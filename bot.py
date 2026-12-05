@@ -175,11 +175,35 @@ async def setup_cmd(
         )
         return
 
+    # Fetching deals can take a few seconds; defer so the interaction doesn't time out.
+    await interaction.response.defer(ephemeral=True)
+
+    previous = get_subscription(interaction.guild_id)
+    # Show what's live right now for a new setup or a moved channel,
+    # but not when an admin only re-runs /setup to change the ping role.
+    show_current = previous is None or previous.channel_id != channel.id
+
     set_subscription(interaction.guild_id, channel.id, ping_role.id if ping_role else None)
     extra = f" and ping {ping_role.mention}" if ping_role else ""
-    await interaction.response.send_message(
-        f"✅ New free game deals will be posted in {channel.mention}{extra}.\n"
-        "Use `/freegames` to see what's free right now.",
+    note = ""
+
+    if show_current:
+        offers = await current_offers()
+        if offers:
+            try:
+                await channel.send("🎁 **Free to keep right now:**")
+                for i in range(0, len(offers), 10):  # Discord allows 10 embeds per message
+                    await channel.send(embeds=[build_embed(o) for o in offers[i:i + 10]])
+                note = f"\nI've posted the {len(offers)} deal(s) that are live right now."
+            except discord.HTTPException as exc:
+                log.warning("Could not post current deals in channel %s: %s", channel.id, exc)
+                note = "\nI couldn't post the current deals; check my permissions in that channel."
+        else:
+            note = "\nNo free-to-keep games are live right now; I'll post here when one appears."
+
+    await interaction.followup.send(
+        f"✅ New free game deals will be posted in {channel.mention}{extra}.{note}\n"
+        "Use `/freegames` any time to see what's free.",
         ephemeral=True,
         allowed_mentions=discord.AllowedMentions.none(),
     )
@@ -230,7 +254,7 @@ async def status_cmd(interaction: discord.Interaction):
 # ---------------------------------------------------------------- lifecycle
 
 WELCOME = (
-    "Hi, thanks for adding me! I post **free-to-keep games** (Epic, Steam, GOG, Humble) as they appear.\n"
+    "👋 Thanks for adding me! I post **free-to-keep games** (Epic, Steam, GOG, Humble) as they appear.\n"
     "A server admin (needs *Manage Server*) can run `/setup` to choose the channel. "
     "Anyone can use `/freegames` to see what's free right now."
 )
