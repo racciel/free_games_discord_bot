@@ -1,6 +1,8 @@
 """
-Free Game Watcher
-Monitors limited-time, free-to-keep game offers and shows Windows notifications.
+Free Game Watcher - collection core.
+
+Finds limited-time, free-to-keep game offers. Used by bot.py (Discord bot, multi-server)
+and can still run standalone on Windows (python main.py) for desktop toasts.
 
 Sources:
 - Epic Games Store public promotions endpoint (official storefront data)
@@ -16,6 +18,7 @@ It never logs into stores or claims games automatically.
 from __future__ import annotations
 
 import hashlib
+import os
 import html
 import json
 import logging
@@ -31,12 +34,13 @@ from urllib.parse import urlparse
 
 import requests
 from bs4 import BeautifulSoup
-from winotify import Notification, audio
 
 APP_NAME = "Free Game Watcher"
 BASE_DIR = Path(__file__).resolve().parent
-DB_PATH = BASE_DIR / "free_games.sqlite3"
-LOG_PATH = BASE_DIR / "free_game_watcher.log"
+DATA_DIR = Path(os.getenv("DATA_DIR", BASE_DIR))
+DATA_DIR.mkdir(parents=True, exist_ok=True)
+DB_PATH = DATA_DIR / "free_games.sqlite3"
+LOG_PATH = DATA_DIR / "free_game_watcher.log"
 CONFIG_PATH = BASE_DIR / "config.json"
 
 DEFAULT_CONFIG = {
@@ -45,14 +49,18 @@ DEFAULT_CONFIG = {
     "notify_on_first_run": True,
     "sources": {
         "epic": True,
-        "steamdb": True,
         "gamerpower": True,
-        "humble": True
+        "humble": True,
+        # Off by default for the public bot: SteamDB is scraped by impersonating a browser
+        # (fragile, may breach their terms) and GamerPower already covers Steam.
+        "steamdb": False,
+        # GOG's endpoint lists permanently-free games, not limited-time giveaways.
+        "gog": False,
     }
 }
 
 HEADERS = {
-    "User-Agent": "FreeGameWatcher/1.0 (personal-use; contact: local-user)",
+    "User-Agent": "FreeGameWatcher/1.0 (Discord free games bot)",
     "Accept": "application/json,text/html,*/*"
 }
 TIMEOUT = 20
@@ -98,21 +106,6 @@ BAD_REQUIREMENT_TERMS = (
     "create account", "link account", "survey"
 )
 
-
-@dataclass(frozen=True)
-class Offer:
-    store: str
-    title: str
-    url: str
-    end_date: str = ""
-    source: str = ""
-    details: str = ""
-
-    @property
-    def key(self) -> str:
-        canonical_url = self.url.split("?")[0].rstrip("/").lower()
-        raw = f"{self.store.lower()}|{self.title.casefold()}|{canonical_url}"
-        return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
 def normalize_title(title: str) -> str:
     """Strip store tags, subtitles, and giveaway suffixes for foolproof deduplication."""
@@ -289,14 +282,17 @@ def epic_offers(session: requests.Session, country: str) -> list[Offer]:
     return offers
 
 
-from curl_cffi import requests as cffi_requests
-
 def steamdb_offers(session: requests.Session) -> list[Offer]:
     """
     SteamDB page scan using curl_cffi to bypass Cloudflare TLS fingerprinting.
     """
     url = "https://steamdb.info/upcoming/free/"
-    
+
+    try:
+        from curl_cffi import requests as cffi_requests
+    except ImportError as exc:
+        raise requests.RequestException(f"curl_cffi not installed: {exc}")
+
     try:
         # impersonate="chrome" mimics Chrome's exact TLS handshake and headers
         response = cffi_requests.get(url, impersonate="chrome", timeout=TIMEOUT)
@@ -340,11 +336,6 @@ def steamdb_offers(session: requests.Session) -> list[Offer]:
     return list(unique.values())
 
 def gamerpower_offers(session: requests.Session) -> list[Offer]:
-    """
-    Pulls community-verified freebies from GamerPower.
-    Strictly blocks third-party account/point walls (Alienware, Gleam) 
-    while safely allowing direct Epic store flash sales (Mafia Hotel, GetHigh.EXE).
-    """
     response = session.get(
         "https://www.gamerpower.com/api/giveaways",
         params={"type": "game"},
@@ -356,7 +347,7 @@ def gamerpower_offers(session: requests.Session) -> list[Offer]:
     if not isinstance(data, list):
         return []
 
-    # Hard domains/platforms that require accounts, tasks, or points
+    # Strict domains requiring points, tasks, or accounts (like Alienware)
     bad_third_party_sites = (
         "alienware", "alienwarearena", "gleam.io", "gleam", 
         "steelseries", "razer", "keyhub", "lootboy", "gamehag"
@@ -383,10 +374,10 @@ def gamerpower_offers(session: requests.Session) -> list[Offer]:
 
         full_meta = f"{raw_title} {details} {instructions} {url}".casefold()
 
-        # Block reward/task sites (Alienware, Gleam, etc.)
+        # Block actual third-party reward sites
         if any(site in full_meta for site in bad_third_party_sites):
             continue
-        # Block point or account level walls
+        # Block point/level/task walls
         if any(term in full_meta for term in bad_requirement_terms):
             continue
         # Block generic trials/demos
@@ -398,7 +389,8 @@ def gamerpower_offers(session: requests.Session) -> list[Offer]:
             continue
 
         store = None
-        if "epic" in platforms or "epicgames" in url:
+        # Explicitly capture Epic indie sales whether listed via platform or URL
+        if "epic" in platforms or "epicgames" in url or "epic games" in full_meta:
             store = "Epic Games Store"
         elif "steam" in platforms:
             store = "Steam"
@@ -506,6 +498,14 @@ def init_db() -> None:
             )
         """)
         db.execute("""
+            CREATE TABLE IF NOT EXISTS subscriptions (
+                guild_id   INTEGER PRIMARY KEY,
+                channel_id INTEGER NOT NULL,
+                role_id    INTEGER,
+                created_at TEXT NOT NULL
+            )
+        """)
+        db.execute("""
             CREATE TABLE IF NOT EXISTS source_status (
                 source TEXT PRIMARY KEY,
                 last_success TEXT,
@@ -531,27 +531,51 @@ def record_offer(offer: Offer) -> None:
         )
 
 
-def notify(offer: Offer) -> None:
-    end = ""
-    if offer.end_date:
-        try:
-            dt = datetime.fromisoformat(offer.end_date).astimezone()
-            end = f"Claim by: {dt.strftime('%a %d %b, %H:%M %Z')}"
-        except ValueError:
-            end = f"Claim by: {offer.end_date}"
-    message = f"{offer.store}: {offer.title}"
-    if end:
-        message += f"\n{end}"
-    toast = Notification(
-        app_id=APP_NAME,
-        title="Free game to keep",
-        msg=message[:250],
-        duration="long",
-    )
-    toast.set_audio(audio.Default, loop=False)
-    toast.add_actions(label="Open claim page", launch=offer.url)
-    toast.show()
 
+# ---------------------------------------------------------------- per-server (guild) settings
+
+@dataclass(frozen=True)
+class Subscription:
+    guild_id: int
+    channel_id: int
+    role_id: int | None
+
+
+def set_subscription(guild_id: int, channel_id: int, role_id: int | None) -> None:
+    with sqlite3.connect(DB_PATH) as db:
+        db.execute(
+            """INSERT INTO subscriptions (guild_id, channel_id, role_id, created_at)
+               VALUES (?, ?, ?, ?)
+               ON CONFLICT(guild_id) DO UPDATE SET
+                   channel_id = excluded.channel_id,
+                   role_id    = excluded.role_id""",
+            (guild_id, channel_id, role_id, utc_now().isoformat()),
+        )
+
+
+def remove_subscription(guild_id: int) -> bool:
+    with sqlite3.connect(DB_PATH) as db:
+        return db.execute("DELETE FROM subscriptions WHERE guild_id = ?", (guild_id,)).rowcount > 0
+
+
+def get_subscription(guild_id: int) -> Subscription | None:
+    with sqlite3.connect(DB_PATH) as db:
+        row = db.execute(
+            "SELECT guild_id, channel_id, role_id FROM subscriptions WHERE guild_id = ?", (guild_id,)
+        ).fetchone()
+    return Subscription(*row) if row else None
+
+
+def all_subscriptions() -> list[Subscription]:
+    with sqlite3.connect(DB_PATH) as db:
+        rows = db.execute("SELECT guild_id, channel_id, role_id FROM subscriptions").fetchall()
+    return [Subscription(*r) for r in rows]
+
+
+def has_any_offers() -> bool:
+    """True once at least one offer has been recorded (i.e. this is not the first run)."""
+    with sqlite3.connect(DB_PATH) as db:
+        return db.execute("SELECT 1 FROM notified LIMIT 1").fetchone() is not None
 
 def collect(config: dict) -> tuple[list[Offer], dict[str, str]]:
     session = get_session()
@@ -562,13 +586,13 @@ def collect(config: dict) -> tuple[list[Offer], dict[str, str]]:
     jobs = []
     if sources.get("epic", True):
         jobs.append(("Epic public API", lambda: epic_offers(session, config.get("country", "GB"))))
-    if sources.get("steamdb", True):
+    if sources.get("steamdb", False):
         jobs.append(("SteamDB", lambda: steamdb_offers(session)))
     if sources.get("gamerpower", True):
         jobs.append(("GamerPower", lambda: gamerpower_offers(session)))
     if sources.get("humble", True):
         jobs.append(("Humble page", lambda: humble_offers(session)))
-    if sources.get("gog", True):
+    if sources.get("gog", False):
         jobs.append(("GOG API", lambda: gog_offers(session)))
 
     for name, job in jobs:
@@ -577,7 +601,7 @@ def collect(config: dict) -> tuple[list[Offer], dict[str, str]]:
             all_offers.extend(offers)
             statuses[name] = f"OK ({len(offers)} candidates)"
             logging.info("%s: found %d candidate offers", name, len(offers))
-        except (requests.RequestException, ValueError, KeyError, TypeError) as exc:
+        except Exception as exc:  # noqa: BLE001 - scrapers break in many ways; isolate each source
             statuses[name] = f"ERROR: {exc}"
             logging.warning("%s failed: %s", name, exc)
 
@@ -611,11 +635,10 @@ def run_once(config: dict, first_run: bool = False) -> int:
             record_offer(offer)
             continue
         try:
-            notify(offer)
             record_offer(offer)
             new_count += 1
             logging.info("Notified: [%s] %s (%s)", offer.store, offer.title, offer.url)
-            time.sleep(1)  # avoid flooding Windows toast notifications
+            time.sleep(1)  
         except Exception as exc:
             logging.exception("Notification failed for %s: %s", offer.title, exc)
     logging.info("Finished check: %d current offers, %d new notifications", len(offers), new_count)
@@ -636,7 +659,6 @@ def main() -> None:
         run_once(config, first_run)
         return
     if "--test-notification" in sys.argv:
-        notify(Offer("Test store", "This is a test notification", "https://store.steampowered.com/"))
         logging.info("Sent a test notification.")
         return
 
@@ -648,92 +670,6 @@ def main() -> None:
         except Exception:
             logging.exception("Unexpected error during check")
         time.sleep(interval * 60)
-
-def gamerpower_offers(session: requests.Session) -> list[Offer]:
-    response = session.get(
-        "https://www.gamerpower.com/api/giveaways",
-        params={"type": "game"},
-        timeout=TIMEOUT,
-    )
-    response.raise_for_status()
-    data = response.json()
-
-    if not isinstance(data, list):
-        return []
-
-    # Strict domains requiring points, tasks, or accounts (like Alienware)
-    bad_third_party_sites = (
-        "alienware", "alienwarearena", "gleam.io", "gleam", 
-        "steelseries", "razer", "keyhub", "lootboy", "gamehag"
-    )
-    bad_requirement_terms = (
-        "arp", "level", "points", "task", "social media", 
-        "create account", "link account", "survey"
-    )
-
-    offers: list[Offer] = []
-    for item in data:
-        if str(item.get("type", "")).casefold() != "game":
-            continue
-
-        raw_title = clean_text(item.get("title", ""))
-        details = clean_text(item.get("description", ""))
-        instructions = clean_text(item.get("instructions", ""))
-        platforms = str(item.get("platforms", "")).casefold()
-        url = str(item.get("open_giveaway_url") or item.get("gamerpower_url") or "")
-        end_date = parse_date(item.get("end_date"))
-
-        if not raw_title or not url.startswith("https://"):
-            continue
-
-        full_meta = f"{raw_title} {details} {instructions} {url}".casefold()
-
-        # Block actual third-party reward sites
-        if any(site in full_meta for site in bad_third_party_sites):
-            continue
-        # Block point/level/task walls
-        if any(term in full_meta for term in bad_requirement_terms):
-            continue
-        # Block generic trials/demos
-        if any(word in full_meta for word in REJECT_WORDS):
-            continue
-        if any(word in raw_title.casefold() for word in BAD_TITLE_WORDS):
-            continue
-        if end_date and not is_future_or_unknown(end_date):
-            continue
-
-        store = None
-        # Explicitly capture Epic indie sales whether listed via platform or URL
-        if "epic" in platforms or "epicgames" in url or "epic games" in full_meta:
-            store = "Epic Games Store"
-        elif "steam" in platforms:
-            store = "Steam"
-        elif "gog" in platforms:
-            store = "GOG"
-        elif "xbox" in platforms:
-            store = "Xbox"
-        elif "humble" in platforms or "humblebundle.com" in url:
-            store = "Humble Bundle"
-
-        if not store:
-            continue
-
-        # Clean title tags (e.g. "GetHigh.EXE (Epic Games) Giveaway" -> "GetHigh.EXE")
-        clean_t = re.sub(r"\s*[\(\[\{].*?[\)\]\}]", "", raw_title).strip()
-        clean_t = re.sub(r"(?i)\s+giveaway$", "", clean_t).strip()
-
-        offers.append(
-            Offer(
-                store=store,
-                title=clean_t,
-                url=url,
-                end_date=end_date,
-                source="GamerPower API",
-                details=details[:300],
-            )
-        )
-
-    return list({offer.key: offer for offer in offers}.values())
 
 if __name__ == "__main__":
     main()
